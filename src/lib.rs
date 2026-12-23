@@ -111,6 +111,7 @@ impl UdpListener {
                                     peer_addr,
                                     receiver: Arc::new(Mutex::new(child_rx)),
                                     socket: socket.clone(),
+                                    connected: false,
                                     handler: None,
                                     drop: Some(drop_tx.clone()),
                                     remaining: None,
@@ -160,6 +161,7 @@ pub struct UdpStream {
     peer_addr: SocketAddr,
     receiver: Arc<Mutex<mpsc::Receiver<Bytes>>>,
     socket: Arc<tokio::net::UdpSocket>,
+    connected: bool,
     handler: Option<tokio::task::JoinHandle<()>>,
     drop: Option<mpsc::Sender<SocketAddr>>,
     remaining: Option<Bytes>,
@@ -231,6 +233,7 @@ impl UdpStream {
             peer_addr,
             receiver: Arc::new(Mutex::new(child_rx)),
             socket: socket.clone(),
+            connected: true,
             handler: Some(handler),
             drop: None,
             remaining: None,
@@ -288,7 +291,12 @@ impl AsyncRead for UdpStream {
 
 impl AsyncWrite for UdpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
-        match self.socket.poll_send_to(cx, buf, self.peer_addr) {
+        let result = if self.connected {
+            self.socket.poll_send(cx, buf)
+        } else {
+            self.socket.poll_send_to(cx, buf, self.peer_addr)
+        };
+        match result {
             Poll::Ready(Ok(r)) => Poll::Ready(Ok(r)),
             Poll::Ready(Err(e)) => {
                 if let Some(drop) = &self.drop {
@@ -311,10 +319,37 @@ impl AsyncWrite for UdpStream {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::{io::AsyncReadExt, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
 
     async fn send(socket: &UdpSocket, addr: SocketAddr, data: &[u8]) {
         socket.send_to(data, addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connected_stream_uses_send_for_connected_socket() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(echo_addr).await.unwrap();
+        let mut stream = UdpStream::from_tokio(socket, echo_addr).await.unwrap();
+
+        stream.write_all(b"x").await.unwrap();
+        let mut received = [0];
+        let stream_addr = stream.local_addr().unwrap();
+        echo.recv(&mut received).await.unwrap();
+        assert_eq!(received[0], b'x');
+
+        echo.send_to(b"y", stream_addr).await.unwrap();
+        let mut reply = [0];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .expect("connected stream stalled")
+            .unwrap();
+        assert_eq!(reply[0], b'y');
     }
 
     async fn expect_byte(stream: &mut UdpStream, expected: u8) {
