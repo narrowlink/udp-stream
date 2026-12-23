@@ -193,6 +193,7 @@ impl UdpStream {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         };
         let socket = UdpSocket::bind(local_addr).await?;
+        socket.connect(addr).await?;
         Self::from_tokio(socket, addr).await
     }
     /// Creates a new UdpStream from a tokio::net::UdpSocket.
@@ -202,6 +203,16 @@ impl UdpStream {
         socket: UdpSocket,
         peer_addr: SocketAddr,
     ) -> Result<Self, tokio::io::Error> {
+        let connected = match socket.peer_addr() {
+            Ok(actual_peer) if actual_peer == peer_addr => true,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP socket is connected to a different peer",
+                ));
+            }
+            Err(_) => false,
+        };
         let socket = Arc::new(socket);
 
         let local_addr = socket.local_addr()?;
@@ -233,7 +244,7 @@ impl UdpStream {
             peer_addr,
             receiver: Arc::new(Mutex::new(child_rx)),
             socket: socket.clone(),
-            connected: true,
+            connected,
             handler: Some(handler),
             drop: None,
             remaining: None,
@@ -350,6 +361,28 @@ mod tests {
             .expect("connected stream stalled")
             .unwrap();
         assert_eq!(reply[0], b'y');
+    }
+
+    #[tokio::test]
+    async fn connect_creates_a_connected_stream() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+
+        let mut stream = UdpStream::connect(echo_addr).await.unwrap();
+        stream.write_all(b"z").await.unwrap();
+
+        let mut received = [0];
+        let stream_addr = stream.local_addr().unwrap();
+        echo.recv(&mut received).await.unwrap();
+        assert_eq!(received[0], b'z');
+
+        echo.send_to(b"q", stream_addr).await.unwrap();
+        let mut reply = [0];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .expect("connected stream stalled")
+            .unwrap();
+        assert_eq!(reply[0], b'q');
     }
 
     async fn expect_byte(stream: &mut UdpStream, expected: u8) {
