@@ -198,7 +198,8 @@ impl UdpStream {
     }
     /// Creates a new UdpStream from a tokio::net::UdpSocket.
     /// This function is intended to be used to wrap a UDP socket from the tokio library.
-    /// Note: The UdpSocket must have the UdpSocket::connect method called before invoking this function.
+    /// The socket may be connected or unconnected. If the socket is connected,
+    /// `peer_addr` must match the peer specified by `UdpSocket::connect`.
     pub async fn from_tokio(
         socket: UdpSocket,
         peer_addr: SocketAddr,
