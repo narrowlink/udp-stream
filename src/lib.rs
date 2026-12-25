@@ -111,6 +111,7 @@ impl UdpListener {
                                     peer_addr,
                                     receiver: Arc::new(Mutex::new(child_rx)),
                                     socket: socket.clone(),
+                                    connected: false,
                                     handler: None,
                                     drop: Some(drop_tx.clone()),
                                     remaining: None,
@@ -160,6 +161,7 @@ pub struct UdpStream {
     peer_addr: SocketAddr,
     receiver: Arc<Mutex<mpsc::Receiver<Bytes>>>,
     socket: Arc<tokio::net::UdpSocket>,
+    connected: bool,
     handler: Option<tokio::task::JoinHandle<()>>,
     drop: Option<mpsc::Sender<SocketAddr>>,
     remaining: Option<Bytes>,
@@ -191,15 +193,27 @@ impl UdpStream {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         };
         let socket = UdpSocket::bind(local_addr).await?;
+        socket.connect(addr).await?;
         Self::from_tokio(socket, addr).await
     }
     /// Creates a new UdpStream from a tokio::net::UdpSocket.
     /// This function is intended to be used to wrap a UDP socket from the tokio library.
-    /// Note: The UdpSocket must have the UdpSocket::connect method called before invoking this function.
+    /// The socket may be connected or unconnected. If the socket is connected,
+    /// `peer_addr` must match the peer specified by `UdpSocket::connect`.
     pub async fn from_tokio(
         socket: UdpSocket,
         peer_addr: SocketAddr,
     ) -> Result<Self, tokio::io::Error> {
+        let connected = match socket.peer_addr() {
+            Ok(actual_peer) if actual_peer == peer_addr => true,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP socket is connected to a different peer",
+                ));
+            }
+            Err(_) => false,
+        };
         let socket = Arc::new(socket);
 
         let local_addr = socket.local_addr()?;
@@ -231,6 +245,7 @@ impl UdpStream {
             peer_addr,
             receiver: Arc::new(Mutex::new(child_rx)),
             socket: socket.clone(),
+            connected,
             handler: Some(handler),
             drop: None,
             remaining: None,
@@ -288,7 +303,12 @@ impl AsyncRead for UdpStream {
 
 impl AsyncWrite for UdpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
-        match self.socket.poll_send_to(cx, buf, self.peer_addr) {
+        let result = if self.connected {
+            self.socket.poll_send(cx, buf)
+        } else {
+            self.socket.poll_send_to(cx, buf, self.peer_addr)
+        };
+        match result {
             Poll::Ready(Ok(r)) => Poll::Ready(Ok(r)),
             Poll::Ready(Err(e)) => {
                 if let Some(drop) = &self.drop {
@@ -311,10 +331,59 @@ impl AsyncWrite for UdpStream {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::{io::AsyncReadExt, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
 
     async fn send(socket: &UdpSocket, addr: SocketAddr, data: &[u8]) {
         socket.send_to(data, addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connected_stream_uses_send_for_connected_socket() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(echo_addr).await.unwrap();
+        let mut stream = UdpStream::from_tokio(socket, echo_addr).await.unwrap();
+
+        stream.write_all(b"x").await.unwrap();
+        let mut received = [0];
+        let stream_addr = stream.local_addr().unwrap();
+        echo.recv(&mut received).await.unwrap();
+        assert_eq!(received[0], b'x');
+
+        echo.send_to(b"y", stream_addr).await.unwrap();
+        let mut reply = [0];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .expect("connected stream stalled")
+            .unwrap();
+        assert_eq!(reply[0], b'y');
+    }
+
+    #[tokio::test]
+    async fn connect_creates_a_connected_stream() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+
+        let mut stream = UdpStream::connect(echo_addr).await.unwrap();
+        stream.write_all(b"z").await.unwrap();
+
+        let mut received = [0];
+        let stream_addr = stream.local_addr().unwrap();
+        echo.recv(&mut received).await.unwrap();
+        assert_eq!(received[0], b'z');
+
+        echo.send_to(b"q", stream_addr).await.unwrap();
+        let mut reply = [0];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .expect("connected stream stalled")
+            .unwrap();
+        assert_eq!(reply[0], b'q');
     }
 
     async fn expect_byte(stream: &mut UdpStream, expected: u8) {

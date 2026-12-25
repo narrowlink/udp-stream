@@ -10,7 +10,11 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: Install latest stable
@@ -19,8 +23,10 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@nextest
       - name: Run cargo check
+        if: ${{ !cancelled() }}
         run: cargo build --all-features --all-targets --verbose --examples
       - name: Run tests with nextest
+        if: ${{ !cancelled() }}
         run: cargo nextest run --all-features --all-targets --verbose
 
   lint:
